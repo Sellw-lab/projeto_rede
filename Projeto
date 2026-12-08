@@ -1,0 +1,285 @@
+import argparse
+import json
+import socket
+import socketserver
+import threading
+from collections import deque
+from datetime import datetime
+from uuid import uuid4
+
+PORTA_PADRAO = 50000
+TAMANHO_MAXIMO = 64 * 1024
+MAX_MENSAGENS_MEMORIZADAS = 10_000
+
+
+class Par:
+    def __init__(self, conexao, endereco):
+        self.conexao = conexao
+        self.endereco = endereco
+        self.trava_envio = threading.Lock()
+
+    def enviar(self, mensagem):
+        dados = json.dumps(mensagem, ensure_ascii=False).encode("utf-8") + b"\n"
+        with self.trava_envio:
+            self.conexao.sendall(dados)
+
+    def fechar(self):
+        try:
+            self.conexao.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.conexao.close()
+
+
+class ChatLAN:
+    def __init__(self, nome):
+        self.nome = nome
+        self.pares = set()
+        self.trava_pares = threading.Lock()
+        self.ids_vistos = set()
+        self.ordem_ids = deque()
+        self.trava_ids = threading.Lock()
+        self.trava_saida = threading.Lock()
+
+    def imprimir(self, texto):
+        with self.trava_saida:
+            print(texto, flush=True)
+
+    def adicionar_par(self, par):
+        with self.trava_pares:
+            self.pares.add(par)
+
+    def remover_par(self, par):
+        with self.trava_pares:
+            self.pares.discard(par)
+        par.fechar()
+
+    def lembrar_id(self, mensagem_id):
+        with self.trava_ids:
+            if mensagem_id in self.ids_vistos:
+                return False
+
+            self.ids_vistos.add(mensagem_id)
+            self.ordem_ids.append(mensagem_id)
+
+            if len(self.ordem_ids) > MAX_MENSAGENS_MEMORIZADAS:
+                id_antigo = self.ordem_ids.popleft()
+                self.ids_vistos.discard(id_antigo)
+
+            return True
+
+    def transmitir(self, mensagem, ignorar=None):
+        with self.trava_pares:
+            pares = list(self.pares)
+
+        for par in pares:
+            if par is ignorar:
+                continue
+            try:
+                par.enviar(mensagem)
+            except OSError:
+                self.remover_par(par)
+
+    def receber_mensagem(self, mensagem, origem):
+        if not isinstance(mensagem, dict) or mensagem.get("tipo") != "chat":
+            return
+
+        mensagem_id = mensagem.get("id")
+        remetente = mensagem.get("remetente")
+        texto = mensagem.get("texto")
+        horario = mensagem.get("horario")
+
+        if not all(isinstance(valor, str) for valor in (
+            mensagem_id, remetente, texto, horario
+        )):
+            return
+
+        if len(texto.encode("utf-8")) > TAMANHO_MAXIMO:
+            return
+
+        if not self.lembrar_id(mensagem_id):
+            return
+
+        self.imprimir(f"[{horario}] {remetente}: {texto}")
+        self.transmitir(mensagem, ignorar=origem)
+
+    def atender_conexao(self, conexao, endereco):
+        par = Par(conexao, endereco)
+        self.adicionar_par(par)
+        self.imprimir(f"Par conectado: {endereco}")
+
+        buffer = bytearray()
+
+        try:
+            while True:
+                bloco = conexao.recv(4096)
+                if not bloco:
+                    break
+
+                buffer.extend(bloco)
+
+                if len(buffer) > TAMANHO_MAXIMO and b"\n" not in buffer:
+                    break
+
+                while b"\n" in buffer:
+                    linha, _, restante = buffer.partition(b"\n")
+                    buffer = bytearray(restante)
+
+                    if len(linha) > TAMANHO_MAXIMO:
+                        return
+
+                    try:
+                        mensagem = json.loads(linha.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+
+                    self.receber_mensagem(mensagem, par)
+
+        except OSError:
+            pass
+        finally:
+            self.remover_par(par)
+            self.imprimir(f"Par desconectado: {endereco}")
+
+    def iniciar_servidor(self, porta):
+        aplicativo = self
+
+        class Servidor(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        class Manipulador(socketserver.BaseRequestHandler):
+            def handle(self):
+                aplicativo.atender_conexao(
+                    self.request,
+                    self.client_address[0]
+                )
+
+        servidor = Servidor(("0.0.0.0", porta), Manipulador)
+        thread = threading.Thread(target=servidor.serve_forever, daemon=True)
+        thread.start()
+        return servidor
+
+    def conectar(self, ip, porta):
+        try:
+            conexao = socket.create_connection((ip, porta), timeout=5)
+            conexao.settimeout(None)
+        except OSError as erro:
+            self.imprimir(f"Falha ao conectar a {ip}:{porta}: {erro}")
+            return
+
+        self.imprimir(f"Conectado a {ip}:{porta}.")
+        thread = threading.Thread(
+            target=self.atender_conexao,
+            args=(conexao, f"{ip}:{porta}"),
+            daemon=True
+        )
+        thread.start()
+
+    def enviar_texto(self, texto):
+        horario = datetime.now().strftime("%H:%M:%S")
+        mensagem = {
+            "tipo": "chat",
+            "id": str(uuid4()),
+            "remetente": self.nome,
+            "horario": horario,
+            "texto": texto,
+        }
+
+        self.lembrar_id(mensagem["id"])
+        self.imprimir(f"[{horario}] Você: {texto}")
+        self.transmitir(mensagem)
+
+    def listar_pares(self):
+        with self.trava_pares:
+            enderecos = sorted(par.endereco for par in self.pares)
+
+        if enderecos:
+            self.imprimir("Pares conectados: " + ", ".join(enderecos))
+        else:
+            self.imprimir("Nenhum par conectado.")
+
+    def fechar(self):
+        with self.trava_pares:
+            pares = list(self.pares)
+
+        for par in pares:
+            self.remover_par(par)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Chat P2P para rede local")
+    parser.add_argument("--nome", default=socket.gethostname())
+    parser.add_argument("--porta", type=int, default=PORTA_PADRAO)
+    argumentos = parser.parse_args()
+
+    if not 1 <= argumentos.porta <= 65535:
+        parser.error("A porta deve estar entre 1 e 65535.")
+
+    chat = ChatLAN(argumentos.nome)
+
+    try:
+        servidor = chat.iniciar_servidor(argumentos.porta)
+    except OSError as erro:
+        parser.error(f"Não foi possível abrir a porta: {erro}")
+
+    chat.imprimir(
+        f"Chat iniciado como '{argumentos.nome}', "
+        f"porta TCP {argumentos.porta}."
+    )
+    chat.imprimir("Comandos: /conectar IP [PORTA], /pares, /sair")
+
+    try:
+        while True:
+            try:
+                linha = input("> ").strip()
+            except EOFError:
+                break
+
+            if not linha:
+                continue
+
+            if not linha.startswith("/"):
+                if len(linha.encode("utf-8")) > TAMANHO_MAXIMO:
+                    chat.imprimir("Mensagem muito longa.")
+                else:
+                    chat.enviar_texto(linha)
+                continue
+
+            partes = linha.split()
+            comando = partes[0].lower()
+
+            if comando in ("/sair", "/quit"):
+                break
+
+            elif comando == "/pares":
+                chat.listar_pares()
+
+            elif comando == "/conectar":
+                if len(partes) not in (2, 3):
+                    chat.imprimir("Uso: /conectar IP [PORTA]")
+                    continue
+
+                try:
+                    porta = int(partes[2]) if len(partes) == 3 else PORTA_PADRAO
+                    if not 1 <= porta <= 65535:
+                        raise ValueError
+                except ValueError:
+                    chat.imprimir("Porta inválida.")
+                    continue
+
+                chat.conectar(partes[1], porta)
+
+            else:
+                chat.imprimir("Comando desconhecido. Use /conectar, /pares ou /sair.")
+
+    except KeyboardInterrupt:
+        pass
+    finally:
+        chat.fechar()
+        servidor.shutdown()
+        servidor.server_close()
+
+
+if __name__ == "__main__":
+    main()
