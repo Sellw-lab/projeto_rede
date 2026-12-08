@@ -56,6 +56,24 @@ O switch ou ponto de acesso encaminha os pacotes. O protocolo IP identifica os c
 
 Esta é uma aplicação didática para uma LAN confiável. Ela não possui login, criptografia, histórico ou servidor central. As mensagens não saem da rede local, mas qualquer pessoa com acesso à mesma rede e à porta poderá tentar conectar-se.
 
+## Teste automático
+
+O ficheiro `teste_rede.py` simula a janela e confirma que duas instâncias trocam mensagens nos dois sentidos. Não precisa de abrir janelas nem de uma segunda máquina:
+
+```bash
+python3 teste_rede.py
+```
+
+O resultado esperado é `OK: mensagens trocadas nos dois sentidos por TCP.`
+
+## Roteiro para a apresentação
+
+1. Mostrar as duas janelas abertas e o campo do IP.
+2. Explicar que cada programa escuta numa porta e liga-se ao IP do colega.
+3. Enviar uma mensagem e mostrar a chegada ao outro ecrã.
+4. Abrir o diagrama e apontar os três elementos: computadores, IP e porta.
+5. Fechar com a frase: a mensagem vai de uma máquina para a outra sem servidor.
+
 ## Apresentação
 
 A apresentação explica o problema, a arquitetura, os protocolos, o funcionamento e a demonstração prática.
