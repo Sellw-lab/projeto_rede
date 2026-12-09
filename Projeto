@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
-"""Chat ponto a ponto para comunicação direta numa rede local.
-
-Cada participante executa este mesmo programa. A instância abre uma porta TCP
-para receber conexões e pode ligar-se diretamente ao IP de outros participantes.
-Não existe servidor central, conta, base de dados ou dependência da Internet.
-"""
+"""Chat LAN simples: interface gráfica por padrão e modo CMD opcional."""
 
 import argparse
 import ipaddress
 import json
+import queue
 import socket
 import socketserver
 import threading
 from collections import deque
 from datetime import datetime
+try:
+    from tkinter import END, DISABLED, NORMAL, Tk, StringVar, messagebox
+    from tkinter import ttk
+    from tkinter.scrolledtext import ScrolledText
+except ImportError:  # permite usar --cmd em Python sem tkinter instalado
+    END = DISABLED = NORMAL = Tk = StringVar = messagebox = ttk = ScrolledText = None
 from uuid import uuid4
 
 PORTA_PADRAO = 50000
@@ -21,9 +23,19 @@ TAMANHO_MAXIMO = 64 * 1024
 MAX_MENSAGENS_MEMORIZADAS = 10_000
 
 
-class Par:
-    """Representa uma ligação TCP com outro participante."""
+def ip_local():
+    """Descobre um IPv4 local útil para informar ao colega."""
+    sonda = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sonda.connect(("192.0.2.1", 1))
+        return sonda.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        sonda.close()
 
+
+class Par:
     def __init__(self, conexao, endereco):
         self.conexao = conexao
         self.endereco = endereco
@@ -34,7 +46,7 @@ class Par:
             mensagem, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8") + b"\n"
         if len(dados) > TAMANHO_MAXIMO:
-            raise ValueError("mensagem codificada acima do limite")
+            raise ValueError("mensagem acima do limite")
         with self.trava_envio:
             self.conexao.sendall(dados)
 
@@ -50,32 +62,48 @@ class Par:
 
 
 class ChatLAN:
-    def __init__(self, nome):
+    """Rede P2P partilhada pela interface gráfica e pelo modo CMD."""
+
+    def __init__(self, nome, informar=print):
         self.nome = nome
+        self.informar = informar
         self.pares = set()
         self.trava_pares = threading.Lock()
         self.ids_vistos = set()
         self.ordem_ids = deque()
         self.trava_ids = threading.Lock()
-        self.trava_saida = threading.Lock()
         self.encerrado = threading.Event()
+        self.servidor = None
 
-    def imprimir(self, texto):
-        with self.trava_saida:
-            print(texto, flush=True)
+    def mensagem(self, texto):
+        self.informar(texto)
 
-    def adicionar_par(self, par):
+    def iniciar(self, porta, host="0.0.0.0"):
+        aplicativo = self
+
+        class Servidor(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        class Manipulador(socketserver.BaseRequestHandler):
+            def handle(self):
+                aplicativo.atender(self.request, self.client_address[0])
+
+        self.servidor = Servidor((host, porta), Manipulador)
+        threading.Thread(target=self.servidor.serve_forever, daemon=True).start()
+
+    def adicionar(self, par):
         with self.trava_pares:
             self.pares.add(par)
 
-    def remover_par(self, par):
+    def remover(self, par):
         with self.trava_pares:
             existia = par in self.pares
             self.pares.discard(par)
         if existia:
             par.fechar()
 
-    def lembrar_id(self, mensagem_id):
+    def lembrar(self, mensagem_id):
         with self.trava_ids:
             if mensagem_id in self.ids_vistos:
                 return False
@@ -85,7 +113,7 @@ class ChatLAN:
                 self.ids_vistos.discard(self.ordem_ids.popleft())
             return True
 
-    def transmitir(self, mensagem, ignorar=None):
+    def enviar_aos_pares(self, mensagem, ignorar=None):
         with self.trava_pares:
             pares = list(self.pares)
         for par in pares:
@@ -94,33 +122,34 @@ class ChatLAN:
             try:
                 par.enviar(mensagem)
             except (OSError, ValueError):
-                self.remover_par(par)
+                self.remover(par)
 
-    def receber_mensagem(self, mensagem, origem):
+    def receber(self, mensagem, origem):
         if not isinstance(mensagem, dict) or mensagem.get("tipo") != "chat":
             return
-
-        mensagem_id = mensagem.get("id")
-        remetente = mensagem.get("remetente")
-        texto = mensagem.get("texto")
-        horario = mensagem.get("horario")
-        campos = (mensagem_id, remetente, texto, horario)
+        campos = (
+            mensagem.get("id"),
+            mensagem.get("remetente"),
+            mensagem.get("texto"),
+            mensagem.get("horario"),
+        )
         if not all(isinstance(valor, str) and valor for valor in campos):
             return
-        if len(texto.encode("utf-8")) > TAMANHO_MAXIMO:
+        if len(mensagem["texto"].encode("utf-8")) > TAMANHO_MAXIMO:
             return
-        if not self.lembrar_id(mensagem_id):
+        if not self.lembrar(mensagem["id"]):
             return
 
-        self.imprimir(f"[{horario}] {remetente}: {texto}")
-        self.transmitir(mensagem, ignorar=origem)
+        self.mensagem(
+            f"[{mensagem['horario']}] {mensagem['remetente']}: {mensagem['texto']}"
+        )
+        self.enviar_aos_pares(mensagem, ignorar=origem)
 
-    def atender_conexao(self, conexao, endereco):
+    def atender(self, conexao, endereco):
         par = Par(conexao, endereco)
-        self.adicionar_par(par)
-        self.imprimir(f"Par conectado: {endereco}")
+        self.adicionar(par)
+        self.mensagem(f"Ligação recebida de {endereco}")
         buffer = bytearray()
-
         try:
             while not self.encerrado.is_set():
                 bloco = conexao.recv(4096)
@@ -129,68 +158,51 @@ class ChatLAN:
                 buffer.extend(bloco)
                 if len(buffer) > TAMANHO_MAXIMO and b"\n" not in buffer:
                     break
-
                 while b"\n" in buffer:
-                    linha, _, restante = buffer.partition(b"\n")
-                    buffer = bytearray(restante)
+                    linha, _, resto = buffer.partition(b"\n")
+                    buffer = bytearray(resto)
                     if len(linha) > TAMANHO_MAXIMO:
                         return
                     try:
                         mensagem = json.loads(linha.decode("utf-8"))
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         continue
-                    self.receber_mensagem(mensagem, par)
+                    self.receber(mensagem, par)
         except OSError:
             pass
         finally:
-            self.remover_par(par)
-            self.imprimir(f"Par desconectado: {endereco}")
+            self.remover(par)
+            self.mensagem(f"Ligação encerrada: {endereco}")
 
-    def iniciar_servidor(self, porta, host="0.0.0.0"):
-        aplicativo = self
-
-        class Servidor(socketserver.ThreadingTCPServer):
-            allow_reuse_address = True
-            daemon_threads = True
-
-        class Manipulador(socketserver.BaseRequestHandler):
-            def handle(self):
-                aplicativo.atender_conexao(self.request, self.client_address[0])
-
-        servidor = Servidor((host, porta), Manipulador)
-        threading.Thread(target=servidor.serve_forever, daemon=True).start()
-        return servidor
-
-    def conectar(self, ip, porta):
+    def conectar(self, endereco, porta):
         try:
-            ipaddress.ip_address(ip)
+            ipaddress.ip_address(endereco)
         except ValueError:
-            self.imprimir(f"IP inválido: {ip}")
+            self.mensagem(f"IP inválido: {endereco}")
             return False
-
         try:
-            conexao = socket.create_connection((ip, porta), timeout=5)
+            conexao = socket.create_connection((endereco, porta), timeout=5)
             conexao.settimeout(None)
         except OSError as erro:
-            self.imprimir(f"Falha ao conectar a {ip}:{porta}: {erro}")
+            self.mensagem(f"Não foi possível ligar a {endereco}:{porta}: {erro}")
             return False
 
-        self.imprimir(f"Conectado a {ip}:{porta}.")
-        threading.Thread(
-            target=self.atender_conexao,
-            args=(conexao, f"{ip}:{porta}"),
-            daemon=True,
-        ).start()
+        self.adicionar_thread(conexao, f"{endereco}:{porta}")
+        self.mensagem(f"Ligado a {endereco}:{porta}")
         return True
+
+    def adicionar_thread(self, conexao, endereco):
+        threading.Thread(
+            target=self.atender, args=(conexao, endereco), daemon=True
+        ).start()
 
     def enviar_texto(self, texto):
         texto = texto.strip()
         if not texto:
             return
         if len(texto.encode("utf-8")) > TAMANHO_MAXIMO:
-            self.imprimir("Mensagem muito longa.")
+            self.mensagem("Mensagem muito longa.")
             return
-
         horario = datetime.now().strftime("%H:%M:%S")
         mensagem = {
             "tipo": "chat",
@@ -199,24 +211,24 @@ class ChatLAN:
             "horario": horario,
             "texto": texto,
         }
-        self.lembrar_id(mensagem["id"])
-        self.imprimir(f"[{horario}] Você: {texto}")
-        self.transmitir(mensagem)
+        self.lembrar(mensagem["id"])
+        self.mensagem(f"[{horario}] Você: {texto}")
+        self.enviar_aos_pares(mensagem)
 
-    def listar_pares(self):
+    def lista_pares(self):
         with self.trava_pares:
-            enderecos = sorted(par.endereco for par in self.pares)
-        self.imprimir(
-            "Pares conectados: " + ", ".join(enderecos)
-            if enderecos else "Nenhum par conectado."
-        )
+            return sorted(par.endereco for par in self.pares)
 
     def fechar(self):
         self.encerrado.set()
         with self.trava_pares:
             pares = list(self.pares)
         for par in pares:
-            self.remover_par(par)
+            self.remover(par)
+        if self.servidor:
+            self.servidor.shutdown()
+            self.servidor.server_close()
+            self.servidor = None
 
 
 def porta_valida(valor):
@@ -229,21 +241,18 @@ def porta_valida(valor):
     return porta
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Chat P2P para rede local")
-    parser.add_argument("--nome", default=socket.gethostname(), help="nome exibido no chat")
-    parser.add_argument("--porta", type=porta_valida, default=PORTA_PADRAO, help="porta TCP local")
-    argumentos = parser.parse_args()
-    chat = ChatLAN(argumentos.nome)
-
+def executar_cmd(nome, porta):
+    saida = lambda texto: print(texto, flush=True)
+    chat = ChatLAN(nome, saida)
     try:
-        servidor = chat.iniciar_servidor(argumentos.porta)
+        chat.iniciar(porta)
     except OSError as erro:
-        parser.error(f"não foi possível abrir a porta: {erro}")
+        print(f"Não foi possível abrir a porta {porta}: {erro}")
+        return
 
-    chat.imprimir(f"Chat iniciado como '{argumentos.nome}', porta TCP {argumentos.porta}.")
-    chat.imprimir("Comandos: /conectar IP [PORTA], /pares, /sair")
-
+    print(f"Chat CMD iniciado como '{nome}'")
+    print(f"IP local: {ip_local()} | Porta: {porta}")
+    print("Comandos: /conectar IP [PORTA], /pares, /sair")
     try:
         while True:
             try:
@@ -255,32 +264,148 @@ def main():
             if not linha.startswith("/"):
                 chat.enviar_texto(linha)
                 continue
-
             partes = linha.split()
             comando = partes[0].lower()
             if comando in ("/sair", "/quit"):
                 break
             if comando == "/pares":
-                chat.listar_pares()
-                continue
-            if comando == "/conectar":
-                if len(partes) not in (2, 3):
-                    chat.imprimir("Uso: /conectar IP [PORTA]")
-                    continue
-                try:
-                    porta = porta_valida(partes[2]) if len(partes) == 3 else PORTA_PADRAO
-                except argparse.ArgumentTypeError as erro:
-                    chat.imprimir(f"Porta inválida: {erro}")
-                    continue
-                chat.conectar(partes[1], porta)
-                continue
-            chat.imprimir("Comando desconhecido. Use /conectar, /pares ou /sair.")
+                pares = chat.lista_pares()
+                print("Pares: " + ", ".join(pares) if pares else "Nenhum par.")
+            elif comando == "/conectar" and len(partes) in (2, 3):
+                destino = porta if len(partes) == 2 else porta_valida(partes[2])
+                chat.conectar(partes[1], destino)
+            else:
+                print("Use /conectar IP [PORTA], /pares ou /sair")
     except KeyboardInterrupt:
-        chat.imprimir("\nA encerrar...")
+        print()
     finally:
         chat.fechar()
-        servidor.shutdown()
-        servidor.server_close()
+
+
+class JanelaChat:
+    def __init__(self, root, nome, porta):
+        self.root = root
+        self.root.title("Chat LAN — comunicação local")
+        self.root.geometry("760x560")
+        self.fila = queue.Queue()
+        self.porta = porta
+        self.chat = ChatLAN(nome, self.fila.put)
+        self.nome = StringVar(value=nome)
+        self.ip_colega = StringVar()
+        self.porta_colega = StringVar(value=str(porta))
+        self.texto = StringVar()
+        self.status = StringVar(value="A iniciar...")
+        self.criar_interface()
+        self.iniciar_chat()
+        self.root.after(100, self.atualizar_tela)
+        self.root.protocol("WM_DELETE_WINDOW", self.fechar)
+
+    def criar_interface(self):
+        estilo = ttk.Style()
+        try:
+            estilo.theme_use("clam")
+        except Exception:
+            pass
+
+        topo = ttk.Frame(self.root, padding=12)
+        topo.pack(fill="x")
+        ttk.Label(topo, text="Nome:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(topo, textvariable=self.nome, width=20).grid(row=0, column=1, padx=(5, 18))
+        ttk.Label(topo, text="A sua porta:").grid(row=0, column=2, sticky="w")
+        ttk.Label(topo, text=str(self.porta)).grid(row=0, column=3, padx=(5, 18), sticky="w")
+        ttk.Label(topo, textvariable=self.status, foreground="#304C59").grid(row=0, column=4, sticky="e")
+        topo.columnconfigure(4, weight=1)
+
+        ligar = ttk.LabelFrame(self.root, text="Ligar ao colega", padding=10)
+        ligar.pack(fill="x", padx=12, pady=(0, 10))
+        ttk.Label(ligar, text="IP do colega:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(ligar, textvariable=self.ip_colega, width=22).grid(row=0, column=1, padx=6)
+        ttk.Label(ligar, text="Porta:").grid(row=0, column=2, sticky="w")
+        ttk.Entry(ligar, textvariable=self.porta_colega, width=8).grid(row=0, column=3, padx=6)
+        ttk.Button(ligar, text="Ligar", command=self.ligar).grid(row=0, column=4, padx=6)
+        ttk.Button(ligar, text="Ver pares", command=self.ver_pares).grid(row=0, column=5)
+
+        self.historico = ScrolledText(self.root, height=20, state=DISABLED, wrap="word", font=("Segoe UI", 11))
+        self.historico.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+
+        baixo = ttk.Frame(self.root, padding=(12, 0, 12, 12))
+        baixo.pack(fill="x")
+        caixa = ttk.Entry(baixo, textvariable=self.texto)
+        caixa.pack(side="left", fill="x", expand=True)
+        caixa.bind("<Return>", lambda _evento: self.enviar())
+        ttk.Button(baixo, text="Enviar", command=self.enviar).pack(side="left", padx=(8, 0))
+        caixa.focus_set()
+
+    def iniciar_chat(self):
+        try:
+            self.chat.iniciar(self.porta)
+            self.status.set(f"Pronto — IP: {ip_local()}")
+            self.escrever(f"Chat pronto. Diga ao colega para usar este IP: {ip_local()} e a porta {self.porta}.")
+        except OSError as erro:
+            self.status.set("Erro na porta")
+            messagebox.showerror("Não foi possível iniciar", f"A porta {self.porta} está ocupada ou bloqueada.\n\n{erro}")
+
+    def escrever(self, texto):
+        self.historico.configure(state=NORMAL)
+        self.historico.insert(END, texto + "\n")
+        self.historico.see(END)
+        self.historico.configure(state=DISABLED)
+
+    def atualizar_tela(self):
+        try:
+            while True:
+                self.escrever(self.fila.get_nowait())
+        except queue.Empty:
+            pass
+        if not self.chat.encerrado.is_set():
+            self.root.after(100, self.atualizar_tela)
+
+    def ligar(self):
+        ip = self.ip_colega.get().strip()
+        try:
+            porta = porta_valida(self.porta_colega.get())
+        except argparse.ArgumentTypeError as erro:
+            messagebox.showwarning("Porta inválida", str(erro))
+            return
+        if not ip:
+            messagebox.showwarning("IP em falta", "Digite o IPv4 do computador do colega.")
+            return
+        threading.Thread(target=self.chat.conectar, args=(ip, porta), daemon=True).start()
+
+    def enviar(self):
+        texto = self.texto.get()
+        self.texto.set("")
+        self.chat.enviar_texto(texto)
+
+    def ver_pares(self):
+        pares = self.chat.lista_pares()
+        self.escrever("Pares ligados: " + ", ".join(pares) if pares else "Nenhum par ligado.")
+
+    def fechar(self):
+        self.chat.fechar()
+        self.root.destroy()
+
+
+def executar_gui(nome, porta):
+    if Tk is None:
+        print("A interface gráfica precisa do tkinter. Use 'py Projeto --cmd' no CMD.")
+        return
+    root = Tk()
+    JanelaChat(root, nome, porta)
+    root.mainloop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Chat LAN local para Windows")
+    parser.add_argument("--nome", default=socket.gethostname(), help="nome mostrado no chat")
+    parser.add_argument("--porta", type=porta_valida, default=PORTA_PADRAO, help="porta TCP local")
+    parser.add_argument("--cmd", action="store_true", help="manter o chat no CMD (opção padrão)")
+    parser.add_argument("--gui", action="store_true", help="abrir a interface gráfica opcional")
+    argumentos = parser.parse_args()
+    if argumentos.gui:
+        executar_gui(argumentos.nome, argumentos.porta)
+    else:
+        executar_cmd(argumentos.nome, argumentos.porta)
 
 
 if __name__ == "__main__":
